@@ -75,7 +75,8 @@ class CloningViewModel @Inject constructor(
 
             val existingClonePackages = cloneRepository.getClonePackageNames(packageName)
 
-            cloningPipeline.clone(app, existingClonePackages).collect { progress ->
+            val label = _uiState.value.customName.ifBlank { "${app.label} Clone" }
+            cloningPipeline.clone(app, existingClonePackages, label).collect { progress ->
                 _uiState.value = _uiState.value.copy(
                     progress = progress,
                     isComplete = progress is CloningProgress.Complete,

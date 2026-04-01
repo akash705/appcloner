@@ -12,10 +12,6 @@ import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/**
- * Patches the package name in APK binary AndroidManifest.xml files.
- * Handles both base APKs and split APKs.
- */
 @Singleton
 class ManifestPatcher @Inject constructor() {
 
@@ -24,29 +20,37 @@ class ManifestPatcher @Inject constructor() {
         private const val RES_XML_TYPE: Short = 0x0003
         private const val RES_STRING_POOL_TYPE: Short = 0x0001
         private const val UTF8_FLAG = 1 shl 8
+
+        // AXML chunk types
+        private const val RES_XML_START_ELEMENT_TYPE: Short = 0x0102
+
+        // Res_value data types
+        private const val TYPE_REFERENCE: Byte = 0x01
+        private const val TYPE_STRING: Byte = 0x03
     }
 
-    /**
-     * Patches the base APK and all split APKs in the work directory.
-     * Returns a list of all patched APK files (base first, then splits).
-     */
-    fun patchAllApks(workDir: File, originalPackage: String, newPackage: String): List<File> {
+    fun patchAllApks(
+        workDir: File,
+        originalPackage: String,
+        newPackage: String,
+        customLabel: String? = null
+    ): List<File> {
         val result = mutableListOf<File>()
 
-        // Patch base APK
         val baseApk = File(workDir, "base.apk")
         if (baseApk.exists()) {
-            val patched = patchApk(baseApk, workDir, "patched_base.apk", originalPackage, newPackage)
+            // Only apply custom label to the base APK
+            val patched = patchApk(baseApk, workDir, "patched_base.apk", originalPackage, newPackage, customLabel)
             result.add(patched)
         }
 
-        // Patch split APKs
         val splitFiles = workDir.listFiles { f -> f.name.startsWith("split_") && f.name.endsWith(".apk") }
             ?.sorted() ?: emptyList()
 
         for (splitFile in splitFiles) {
             val patchedName = "patched_${splitFile.name}"
-            val patched = patchApk(splitFile, workDir, patchedName, originalPackage, newPackage)
+            // Splits don't need label change
+            val patched = patchApk(splitFile, workDir, patchedName, originalPackage, newPackage, null)
             result.add(patched)
         }
 
@@ -59,7 +63,8 @@ class ManifestPatcher @Inject constructor() {
         workDir: File,
         outputName: String,
         originalPackage: String,
-        newPackage: String
+        newPackage: String,
+        customLabel: String?
     ): File {
         val patchedApk = File(workDir, outputName)
 
@@ -68,29 +73,24 @@ class ManifestPatcher @Inject constructor() {
                 for (entry in zipIn.entries()) {
                     val name = entry.name
 
-                    // Skip old signatures
                     if (name.startsWith("META-INF/") &&
                         (name.endsWith(".SF") || name.endsWith(".RSA") ||
                             name.endsWith(".DSA") || name.endsWith(".MF"))
                     ) continue
 
                     if (name == "AndroidManifest.xml") {
-                        // Manifest is small (~1-5KB), safe to read into memory and patch
                         val newEntry = ZipEntry(name).apply {
                             method = ZipEntry.DEFLATED
                         }
                         zipOut.putNextEntry(newEntry)
                         val data = zipIn.getInputStream(entry).use { it.readBytes() }
-                        val patched = patchBinaryManifest(data, originalPackage, newPackage)
+                        val patched = patchBinaryManifest(data, originalPackage, newPackage, customLabel)
                         zipOut.write(patched)
                     } else {
-                        // Preserve original compression method — native .so files MUST stay STORED
                         val newEntry = ZipEntry(entry).apply {
-                            // ZipEntry copy constructor preserves method, crc, sizes
-                            compressedSize = -1 // reset so ZipOutputStream recalculates if needed
+                            compressedSize = -1
                         }
                         zipOut.putNextEntry(newEntry)
-                        // Stream without loading into memory
                         zipIn.getInputStream(entry).use { input ->
                             val buffer = ByteArray(65536)
                             var bytesRead: Int
@@ -111,20 +111,19 @@ class ManifestPatcher @Inject constructor() {
     private fun patchBinaryManifest(
         data: ByteArray,
         originalPackage: String,
-        newPackage: String
+        newPackage: String,
+        customLabel: String?
     ): ByteArray {
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
 
-        // --- File header ---
         val fileType = buf.getShort(0)
         val fileHeaderSize = buf.getShort(2).toInt() and 0xFFFF
 
         if (fileType != RES_XML_TYPE) {
-            Log.w(TAG, "Not a valid AXML file (type=${fileType}), returning as-is")
+            Log.w(TAG, "Not a valid AXML file, returning as-is")
             return data
         }
 
-        // --- String pool chunk ---
         val spOffset = fileHeaderSize
         val spType = buf.getShort(spOffset)
 
@@ -142,17 +141,14 @@ class ManifestPatcher @Inject constructor() {
         val stylesStart = buf.getInt(spOffset + 24)
         val isUtf8 = (flags and UTF8_FLAG) != 0
 
-        // Read string offsets
         val offsetsStart = spOffset + spHeaderSize
         val stringOffsets = IntArray(stringCount)
         for (i in 0 until stringCount) {
             stringOffsets[i] = buf.getInt(offsetsStart + i * 4)
         }
 
-        // Absolute start of string data
         val stringDataStart = spOffset + stringsStart
 
-        // Read all strings
         val strings = mutableListOf<String>()
         val rawStringEntries = mutableListOf<ByteArray>()
 
@@ -169,19 +165,15 @@ class ManifestPatcher @Inject constructor() {
                     rawStringEntries.add(result.second)
                 }
             } catch (e: Exception) {
-                // If we can't parse a string, keep the raw bytes
                 Log.w(TAG, "Failed to parse string at index $i: ${e.message}")
                 strings.add("")
-                // Estimate entry size from next offset
-                val nextOffset = if (i + 1 < stringCount) stringOffsets[i + 1]
-                    else (spOffset + spChunkSize - stringDataStart - stringOffsets[i])
                 val entrySize = if (i + 1 < stringCount) stringOffsets[i + 1] - stringOffsets[i]
-                    else (spOffset + (if (stylesStart > 0) stylesStart else spChunkSize)) - strOffset
+                else (spOffset + (if (stylesStart > 0) stylesStart else spChunkSize)) - strOffset
                 rawStringEntries.add(data.copyOfRange(strOffset, strOffset + entrySize.coerceAtLeast(1)))
             }
         }
 
-        // Replace matching strings
+        // Replace package name strings
         var changed = false
         for (i in 0 until stringCount) {
             val s = strings[i]
@@ -194,20 +186,34 @@ class ManifestPatcher @Inject constructor() {
             }
         }
 
+        // Add custom label to string pool if provided
+        var customLabelIndex = -1
+        if (customLabel != null) {
+            customLabelIndex = strings.size
+            strings.add(customLabel)
+            rawStringEntries.add(if (isUtf8) encodeUtf8Entry(customLabel) else encodeUtf16Entry(customLabel))
+            changed = true
+            Log.d(TAG, "  Added custom label '$customLabel' at string pool index $customLabelIndex")
+        }
+
         if (!changed) {
             Log.d(TAG, "No strings matched '$originalPackage', manifest unchanged")
             return data
         }
 
-        // Rebuild string pool data
+        // Find string pool indices for "label" and "application"
+        val labelStringIndex = strings.indexOfFirst { it == "label" }
+        val applicationStringIndex = strings.indexOfFirst { it == "application" }
+
+        // Rebuild string pool
+        val newStringCount = strings.size
         val newStringData = ByteArrayOutputStream()
-        val newOffsets = IntArray(stringCount)
-        for (i in 0 until stringCount) {
+        val newOffsets = IntArray(newStringCount)
+        for (i in 0 until newStringCount) {
             newOffsets[i] = newStringData.size()
             newStringData.write(rawStringEntries[i])
         }
 
-        // Align to 4 bytes
         while (newStringData.size() % 4 != 0) {
             newStringData.write(0)
         }
@@ -232,18 +238,16 @@ class ManifestPatcher @Inject constructor() {
             styleData = ByteArray(0)
         }
 
-        // New chunk sizes
-        val offsetsSize = (stringCount + styleCount) * 4
+        val offsetsSize = (newStringCount + styleCount) * 4
         val newStringsStart = spHeaderSize + offsetsSize
         val newStylesStart = if (styleCount > 0) newStringsStart + newStringBytes.size else 0
         val newSpChunkSize = newStringsStart + newStringBytes.size + styleData.size
 
-        // Build new string pool
         val spBuf = ByteBuffer.allocate(newSpChunkSize).order(ByteOrder.LITTLE_ENDIAN)
         spBuf.putShort(RES_STRING_POOL_TYPE)
         spBuf.putShort(spHeaderSize.toShort())
         spBuf.putInt(newSpChunkSize)
-        spBuf.putInt(stringCount)
+        spBuf.putInt(newStringCount)
         spBuf.putInt(styleCount)
         spBuf.putInt(flags)
         spBuf.putInt(newStringsStart)
@@ -256,9 +260,17 @@ class ManifestPatcher @Inject constructor() {
 
         val newSpBytes = spBuf.array()
 
-        // Reassemble: file header + new string pool + remaining chunks
+        // Get rest of chunks (everything after string pool)
         val restStart = spOffset + spChunkSize
-        val restData = data.copyOfRange(restStart, data.size)
+        val restData = data.copyOfRange(restStart, data.size).copyOf() // mutable copy
+
+        // If custom label provided, patch the <application> element's android:label attribute
+        if (customLabel != null && customLabelIndex >= 0 &&
+            labelStringIndex >= 0 && applicationStringIndex >= 0
+        ) {
+            patchLabelAttribute(restData, applicationStringIndex, labelStringIndex, customLabelIndex)
+        }
+
         val newFileSize = fileHeaderSize + newSpBytes.size + restData.size
 
         val result = ByteBuffer.allocate(newFileSize).order(ByteOrder.LITTLE_ENDIAN)
@@ -270,6 +282,82 @@ class ManifestPatcher @Inject constructor() {
 
         Log.d(TAG, "Manifest patched: ${data.size} -> ${newFileSize} bytes")
         return result.array()
+    }
+
+    /**
+     * Scans the chunk data after the string pool to find the <application> element's
+     * android:label attribute and changes it from a resource reference to a literal string.
+     *
+     * AXML element start chunk (type 0x0102) structure:
+     * - chunk header: type(2) + headerSize(2) + size(4) = 8 bytes
+     * - lineNumber(4) + comment(4) = 8 bytes
+     * - ns(4) + name(4) = 8 bytes (element namespace + name)
+     * - attrStart(2) + attrSize(2) + attrCount(2) + idIdx(2) + classIdx(2) + styleIdx(2) = 12 bytes
+     * - Then attrCount attributes, each 20 bytes:
+     *   ns(4) + name(4) + rawValue(4) + typedValue.size(2) + res0(1) + dataType(1) + data(4)
+     */
+    private fun patchLabelAttribute(
+        restData: ByteArray,
+        applicationNameIndex: Int,
+        labelNameIndex: Int,
+        customLabelPoolIndex: Int
+    ) {
+        val buf = ByteBuffer.wrap(restData).order(ByteOrder.LITTLE_ENDIAN)
+        var pos = 0
+
+        while (pos < restData.size - 8) {
+            val chunkType = buf.getShort(pos)
+            val chunkHeaderSize = buf.getShort(pos + 2).toInt() and 0xFFFF
+            val chunkSize = buf.getInt(pos + 4)
+
+            if (chunkSize <= 0 || chunkSize > restData.size - pos) break
+
+            if (chunkType == RES_XML_START_ELEMENT_TYPE) {
+                // Parse element start
+                // Element name is at offset 20 from chunk start (after header(8) + lineNum(4) + comment(4) + ns(4))
+                val elementNameIdx = buf.getInt(pos + 20)
+
+                if (elementNameIdx == applicationNameIndex) {
+                    Log.d(TAG, "  Found <application> element at offset $pos")
+
+                    // Attributes start at offset 28 from chunk start
+                    val attrStart = buf.getShort(pos + 24).toInt() and 0xFFFF
+                    val attrSize = buf.getShort(pos + 26).toInt() and 0xFFFF
+                    val attrCount = buf.getShort(pos + 28).toInt() and 0xFFFF
+
+                    // Attributes begin at: chunkStart + chunkHeaderSize + attrStart
+                    // But typically chunkHeaderSize = 36 and attrStart = 0, so attrs at pos + 36
+                    val attrsOffset = pos + chunkHeaderSize + attrStart
+
+                    for (i in 0 until attrCount) {
+                        val attrOffset = attrsOffset + i * attrSize
+                        // Each attribute: ns(4) + name(4) + rawValue(4) + size(2) + res0(1) + type(1) + data(4)
+                        val attrNameIdx = buf.getInt(attrOffset + 4)
+
+                        if (attrNameIdx == labelNameIndex) {
+                            val oldType = restData[attrOffset + 15] // dataType byte
+                            Log.d(TAG, "  Found android:label attribute at offset $attrOffset, type=$oldType")
+
+                            // Change rawValue to point to our custom label string
+                            buf.putInt(attrOffset + 8, customLabelPoolIndex)
+
+                            // Change typedValue.dataType from REFERENCE(1) to STRING(3)
+                            restData[attrOffset + 15] = TYPE_STRING
+
+                            // Change typedValue.data to the string pool index
+                            buf.putInt(attrOffset + 16, customLabelPoolIndex)
+
+                            Log.d(TAG, "  Changed label attribute to string pool index $customLabelPoolIndex")
+                            return
+                        }
+                    }
+                }
+            }
+
+            pos += chunkSize
+        }
+
+        Log.w(TAG, "  Could not find <application> android:label attribute to patch")
     }
 
     private fun readUtf8String(data: ByteArray, offset: Int): Pair<String, ByteArray> {

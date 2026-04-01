@@ -39,7 +39,8 @@ class CloningPipeline @Inject constructor(
 
     fun clone(
         app: InstalledApp,
-        existingClonePackages: Set<String>
+        existingClonePackages: Set<String>,
+        customLabel: String? = null
     ): Flow<CloningProgress> = flow {
         var workDir: File? = null
 
@@ -59,7 +60,7 @@ class CloningPipeline @Inject constructor(
 
             // Step 2: Patch all manifests (base + splits)
             emit(CloningProgress.Patching)
-            val patchedApks = manifestPatcher.patchAllApks(workDir, app.packageName, clonePackage)
+            val patchedApks = manifestPatcher.patchAllApks(workDir, app.packageName, clonePackage, customLabel)
             Log.d(TAG, "Patched ${patchedApks.size} APK(s)")
 
             // Step 3: Sign all APKs
