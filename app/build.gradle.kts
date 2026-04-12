@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -8,9 +6,10 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val keystoreProperties = Properties().apply {
-    val f = rootProject.file("keystore.properties")
-    if (f.exists()) load(f.inputStream())
+fun getKeychainPassword(account: String, service: String): String {
+    return Runtime.getRuntime()
+        .exec(arrayOf("security", "find-generic-password", "-a", account, "-s", service, "-w"))
+        .inputStream.bufferedReader().readLine() ?: ""
 }
 
 android {
@@ -29,12 +28,10 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file(keystoreProperties["storeFile"] as String)
-            storePassword = keystoreProperties["storePassword"] as String
-            keyAlias = keystoreProperties["keyAlias"] as String
-            keyPassword = keystoreProperties["keyPassword"] as String
-            enableV1Signing = true
-            enableV2Signing = true
+            storeFile = file("${System.getProperty("user.home")}/.android/release.jks")
+            storePassword = getKeychainPassword("release-key", "android-release-keystore")
+            keyAlias = "release-key"
+            keyPassword = getKeychainPassword("release-key", "android-release-keystore")
         }
     }
 
